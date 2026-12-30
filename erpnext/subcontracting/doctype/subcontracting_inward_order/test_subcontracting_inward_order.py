@@ -3,11 +3,13 @@
 
 import frappe
 
+from erpnext.accounts.default_accounts import COST_OF_GOODS_SOLD, get_default_account
 from erpnext.manufacturing.doctype.work_order.mapper import make_stock_entry as make_stock_entry_from_wo
 from erpnext.selling.doctype.sales_order.mapper import make_subcontracting_inward_order
 from erpnext.selling.doctype.sales_order.test_sales_order import make_sales_order
 from erpnext.stock.doctype.stock_entry.services.serial_batch import StockEntrySABB, take_reserved_entries
 from erpnext.stock.doctype.stock_entry.stock_entry_utils import make_stock_entry
+from erpnext.stock.doctype.warehouse.test_warehouse import create_warehouse
 from erpnext.stock.serial_batch_bundle import get_batch_nos
 from erpnext.subcontracting.doctype.subcontracting_order.test_subcontracting_order import (
 	make_subcontracted_variant,
@@ -83,6 +85,35 @@ class IntegrationTestSubcontractingInwardOrder(ERPNextTestSuite):
 		second.cancel()
 
 		self.assertEqual(get_delivered_reservations(scio), [(3, 3), (2, 0)])
+
+	@ERPNextTestSuite.change_settings("Stock Settings", {"allow_negative_stock": 0})
+	def test_manufacture_cancel_refused_when_its_reservation_is_delivered(self):
+		scio = make_scio_with_two_manufactures(create_warehouse("_Test SCIO Delivery Warehouse"))
+		make_delivery_of_qty(scio, 2)
+
+		self.assertRaisesRegex(
+			frappe.ValidationError, "Finished Good is already delivered", get_manufacture(scio, "asc").cancel
+		)
+
+	@ERPNextTestSuite.change_settings("Stock Settings", {"allow_negative_stock": 0})
+	def test_manufacture_cancel_allowed_when_its_reservation_is_not_delivered(self):
+		scio = make_scio_with_two_manufactures(create_warehouse("_Test SCIO Delivery Warehouse"))
+		make_delivery_of_qty(scio, 2)
+
+		get_manufacture(scio, "desc").cancel()
+
+		self.assertEqual(get_delivered_reservations(scio), [(3, 2)])
+
+	@ERPNextTestSuite.change_settings("Stock Settings", {"allow_negative_stock": 0})
+	def test_manufacture_cancel_refused_when_less_is_left_than_delivered(self):
+		scio = make_scio_with_two_manufactures(create_warehouse("_Test SCIO Delivery Warehouse"))
+		make_delivery_of_qty(scio, 4)
+
+		self.assertRaisesRegex(
+			frappe.ValidationError,
+			"produced cannot be less than quantity delivered",
+			get_manufacture(scio, "desc").cancel,
+		)
 
 	def test_customer_provided_item_cost_field(self):
 		so, scio = create_so_scio()
@@ -340,6 +371,34 @@ class IntegrationTestSubcontractingInwardOrder(ERPNextTestSuite):
 		scio.reload()
 		wo = frappe.get_doc("Work Order", scio.make_work_order()[0])
 		self.assertEqual(wo.qty, 2)
+
+	def test_customer_material_on_two_bom_rows(self):
+		new_bom = frappe.copy_doc(frappe.get_doc("BOM", "BOM-Basic FG Item-001"))
+		new_bom.items = new_bom.items[:1]
+		new_bom.append("items", {"item_code": "Basic RM", "qty": 2})
+		new_bom.submit()
+		sc_bom = frappe.get_doc("Subcontracting BOM", {"finished_good": "Basic FG Item"})
+		sc_bom.finished_good_bom = new_bom.name
+		sc_bom.save()
+
+		so, scio = create_so_scio()
+		frappe.new_doc("Stock Entry").update(scio.make_rm_stock_entry_inward()).submit()
+		scio.reload()
+		wo = frappe.get_doc("Work Order", scio.make_work_order()[0])
+		wo.skip_transfer = 1
+		wo.submit()
+		manufacture = frappe.new_doc("Stock Entry").update(make_stock_entry_from_wo(wo.name, "Manufacture"))
+		manufacture.save()
+		manufacture.process_loss_qty = 1
+		manufacture.items[-1].qty = 4
+		manufacture.submit()
+
+		scio.reload()
+		self.assertEqual(
+			[(d.required_qty, d.received_qty, d.work_order_qty, d.consumed_qty) for d in scio.received_items],
+			[(15, 15, 15, 15)],
+		)
+		self.assertEqual([d.qty for d in scio.make_rm_stock_entry_inward().get("items")], [3])
 
 	def test_raw_material_received_ignores_excess_of_one_material(self):
 		so, scio = create_so_scio()
@@ -826,6 +885,18 @@ class IntegrationTestSubcontractingInwardOrder(ERPNextTestSuite):
 		delivery.items[0].serial_no = "\n".join(delivery_serial_list)
 		self.assertRaises(frappe.ValidationError, delivery.submit)
 
+	def test_manufacture_after_a_delivery_reserves_its_finished_good(self):
+		so, scio = create_so_scio()
+		frappe.new_doc("Stock Entry").update(scio.make_rm_stock_entry_inward()).submit()
+		scio.reload()
+		wo = submit_work_order(scio)
+		frappe.new_doc("Stock Entry").update(make_stock_entry_from_wo(wo.name, "Manufacture", 3)).submit()
+		make_delivery_of_qty(scio, 2)
+
+		frappe.new_doc("Stock Entry").update(make_stock_entry_from_wo(wo.name, "Manufacture", 2)).submit()
+
+		self.assertEqual(get_delivered_reservations(scio), [(3, 2), (2, 0)])
+
 	def test_fg_item_fields(self):
 		so, scio = create_so_scio()
 		frappe.new_doc("Stock Entry").update(scio.make_rm_stock_entry_inward()).submit()
@@ -1086,6 +1157,39 @@ class IntegrationTestSubcontractingInwardOrder(ERPNextTestSuite):
 		scio.reload()
 		si = make_sales_invoice(so.name)
 		self.assertEqual(len(si.items), 0)
+
+	def test_self_rm_consumed_from_two_warehouses_is_billed_once(self):
+		from erpnext.selling.doctype.sales_order.mapper import make_sales_invoice
+
+		so, scio, manufacture = make_manufacture_with_self_rm_from_two_warehouses(2)
+
+		scio.reload()
+		self.assertEqual(
+			[
+				(row.required_qty, row.consumed_qty)
+				for row in scio.received_items
+				if row.rm_item_code == "Self RM"
+			],
+			[(5, 5)],
+		)
+		si = make_sales_invoice(so.name)
+		self.assertEqual([item.qty for item in si.items if item.item_code == "Self RM"], [5])
+
+		manufacture.cancel()
+		scio.reload()
+		self.assertEqual(
+			[row.consumed_qty for row in scio.received_items if row.rm_item_code == "Self RM"], [0]
+		)
+
+	def test_manufacture_cancel_refused_when_self_rm_billed_above_required(self):
+		from erpnext.selling.doctype.sales_order.mapper import make_sales_invoice
+
+		so, _scio, manufacture = make_manufacture_with_self_rm_from_two_warehouses(3)
+
+		si = make_sales_invoice(so.name)
+		self.assertEqual([item.qty for item in si.items if item.item_code == "Self RM"], [6])
+		si.submit()
+		self.assertRaises(frappe.ValidationError, manufacture.cancel)
 
 	def test_own_material_on_two_manufacture_rows_is_counted_in_full(self):
 		so, scio = create_so_scio()
@@ -1971,6 +2075,66 @@ class IntegrationTestSubcontractingInwardOrder(ERPNextTestSuite):
 		scio = frappe.get_doc(scio.doctype, scio.name)
 		self.assertRaisesRegex(frappe.ValidationError, "higher than the available quantity", scio.submit)
 
+	def test_service_row_keeps_the_sales_order_uom(self):
+		item_list = [
+			{
+				"item_code": "Service Item 1",
+				"qty": 2,
+				"uom": "Box",
+				"conversion_factor": 10,
+				"rate": 500,
+				"fg_item": "Basic FG Item",
+				"fg_item_qty": 20,
+			}
+		]
+		so = make_sales_order(is_subcontracted=1, item_list=item_list)
+		scio = make_subcontracting_inward_order(so.name)
+		scio.items[0].delivery_warehouse = "_Test Warehouse - _TC"
+		scio.submit()
+
+		service_item = scio.service_items[0]
+		self.assertEqual((service_item.qty, service_item.uom, service_item.amount), (2, "Box", 1000))
+		self.assertEqual(frappe.db.get_value("Sales Order Item", so.items[0].name, "subcontracted_qty"), 20)
+
+	def test_partial_inward_order_keeps_service_fractions(self):
+		item_list = [
+			{
+				"item_code": "Service Item 1",
+				"qty": 1,
+				"rate": 600,
+				"fg_item": "Basic FG Item",
+				"fg_item_qty": 6,
+			}
+		]
+		so = make_sales_order(is_subcontracted=1, item_list=item_list)
+		scio = make_subcontracting_inward_order(so.name)
+		scio.items[0].qty = 1
+		scio.items[0].delivery_warehouse = "_Test Warehouse - _TC"
+		scio.submit()
+
+		self.assertEqual(scio.service_items[0].amount, 100)
+		self.assertEqual(make_subcontracting_inward_order(so.name).items[0].qty, 5)
+
+	def test_cancel_with_an_uneven_fg_ratio_clears_subcontracted_qty(self):
+		item_list = [
+			{
+				"item_code": "Service Item 1",
+				"qty": 1,
+				"uom": "Box",
+				"conversion_factor": 10,
+				"fg_item": "Basic FG Item",
+				"fg_item_qty": 3,
+			}
+		]
+		so = make_sales_order(is_subcontracted=1, item_list=item_list)
+		scio = make_subcontracting_inward_order(so.name)
+		scio.items[0].delivery_warehouse = "_Test Warehouse - _TC"
+		scio.submit()
+		self.assertEqual(frappe.db.get_value("Sales Order Item", so.items[0].name, "subcontracted_qty"), 10)
+
+		frappe.get_doc(scio.doctype, scio.name).cancel()
+		self.assertEqual(frappe.db.get_value("Sales Order Item", so.items[0].name, "subcontracted_qty"), 0)
+
 	def test_receipt_cancel_keeps_other_receipt_reservation(self):
 		from erpnext.stock.doctype.stock_reservation_entry.stock_reservation_entry import (
 			get_sre_reserved_qty_details_for_voucher,
@@ -2261,7 +2425,7 @@ class IntegrationTestSubcontractingInwardOrder(ERPNextTestSuite):
 		delivery.save()
 		self.assertEqual(
 			delivery.items[0].expense_account,
-			frappe.get_cached_value("Company", delivery.company, "default_expense_account"),
+			get_default_account(delivery.company, COST_OF_GOODS_SOLD),
 		)
 
 		delivery.items[0].expense_account = "Freight and Forwarding Charges - _TC"
@@ -2302,9 +2466,7 @@ class IntegrationTestSubcontractingInwardOrder(ERPNextTestSuite):
 
 		second.cancel()
 		third = deliver(2, marketing)
-		self.assertEqual(
-			return_account(), frappe.get_cached_value("Company", scio.company, "default_expense_account")
-		)
+		self.assertEqual(return_account(), get_default_account(scio.company, COST_OF_GOODS_SOLD))
 
 		third.cancel()
 		self.assertEqual(return_account(), freight)
@@ -2524,11 +2686,37 @@ def make_manufacture_with_extra_material(extra_qtys):
 	return scio, manufacture
 
 
-def create_so_scio(service_item="Service Item 1", fg_item="Basic FG Item"):
+def make_manufacture_with_self_rm_from_two_warehouses(second_warehouse_qty):
+	"""Manufacture taking 3 Self RM from Stores and the rest from _Test Warehouse 1."""
+	make_stock_entry(
+		item_code="Self RM",
+		qty=second_warehouse_qty,
+		to_warehouse="_Test Warehouse 1 - _TC",
+		purpose="Material Receipt",
+	)
+	so, scio = create_so_scio()
+	frappe.new_doc("Stock Entry").update(scio.make_rm_stock_entry_inward()).submit()
+	scio.reload()
+	wo = frappe.get_doc("Work Order", scio.make_work_order()[0])
+	wo.skip_transfer = 1
+	wo.required_items[-1].source_warehouse = "Stores - _TC"
+	wo.submit()
+
+	manufacture = frappe.new_doc("Stock Entry").update(make_stock_entry_from_wo(wo.name, "Manufacture"))
+	self_rm = next(item for item in manufacture.items if item.item_code == "Self RM")
+	self_rm.qty = 3
+	second_warehouse = frappe.copy_doc(self_rm)
+	second_warehouse.update({"qty": second_warehouse_qty, "s_warehouse": "_Test Warehouse 1 - _TC"})
+	manufacture.append("items", second_warehouse)
+	manufacture.submit()
+	return so, scio, manufacture
+
+
+def create_so_scio(service_item="Service Item 1", fg_item="Basic FG Item", warehouse="_Test Warehouse - _TC"):
 	item_list = [{"item_code": service_item, "qty": 5, "fg_item": fg_item, "fg_item_qty": 5}]
 	so = make_sales_order(is_subcontracted=1, item_list=item_list)
 	scio = make_subcontracting_inward_order(so.name)
-	scio.items[0].delivery_warehouse = "_Test Warehouse - _TC"
+	scio.items[0].delivery_warehouse = warehouse
 	scio.submit()
 	scio.reload()
 	return so, scio
@@ -2542,9 +2730,9 @@ def cancel_one_of_two_deliveries(index):
 	return get_delivered_reservations(scio)
 
 
-def make_scio_with_two_manufactures():
+def make_scio_with_two_manufactures(warehouse="_Test Warehouse - _TC"):
 	"""Order with 3 and then 2 manufactured, each reserved for delivery."""
-	so, scio = create_so_scio()
+	so, scio = create_so_scio(warehouse=warehouse)
 	frappe.new_doc("Stock Entry").update(scio.make_rm_stock_entry_inward()).submit()
 	scio.reload()
 	wo = frappe.get_doc("Work Order", scio.make_work_order()[0])
@@ -2562,6 +2750,17 @@ def make_delivery_of_qty(scio, qty):
 	delivery = frappe.new_doc("Stock Entry").update(scio.make_subcontracting_delivery())
 	delivery.items[0].qty = qty
 	return delivery.submit()
+
+
+def get_manufacture(scio, order):
+	"""First (`asc`) or last (`desc`) Manufacture entry that reserved the order's finished good."""
+	name = frappe.db.get_value(
+		"Stock Reservation Entry",
+		{"voucher_detail_no": scio.items[0].name, "docstatus": 1},
+		"from_voucher_no",
+		order_by=f"creation {order}",
+	)
+	return frappe.get_doc("Stock Entry", name)
 
 
 def get_delivered_reservations(scio):

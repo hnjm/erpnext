@@ -6,6 +6,15 @@ from frappe import _
 from frappe.utils import cint, flt, get_link_to_form
 
 import erpnext
+from erpnext.accounts.default_accounts import (
+	ASSET_RECEIVED_BUT_NOT_BILLED,
+	COST_OF_GOODS_SOLD,
+	EXCHANGE_GAIN_LOSS,
+	PROVISIONAL,
+	STOCK_RECEIVED_BUT_NOT_BILLED,
+	get_default_account,
+)
+from erpnext.accounts.doctype.purchase_invoice.services.expense_account import get_receipts_with_gl_entries
 from erpnext.accounts.general_ledger import get_round_off_account_and_cost_center
 from erpnext.accounts.services.base_gl_composer import BaseGLComposer
 from erpnext.accounts.services.taxes import TaxService
@@ -24,7 +33,9 @@ class PurchaseInvoiceGLComposer(BaseGLComposer):
 		doc.auto_accounting_for_stock = erpnext.is_perpetual_inventory_enabled(doc.company)
 
 		if doc.auto_accounting_for_stock:
-			doc.stock_received_but_not_billed = doc.get_company_default("stock_received_but_not_billed")
+			doc.stock_received_but_not_billed = get_default_account(
+				doc.company, STOCK_RECEIVED_BUT_NOT_BILLED, required=True
+			)
 		else:
 			doc.stock_received_but_not_billed = None
 
@@ -51,6 +62,16 @@ class PurchaseInvoiceGLComposer(BaseGLComposer):
 
 	def make_precision_loss_gl_entry(self, gl_entries):
 		doc = self.doc
+		# without Total taxes, base grand total is the summed base net total and already holds the loss
+		if not (doc.taxes_and_charges_added or doc.taxes_and_charges_deducted):
+			return
+
+		precision_loss = doc.get("base_net_total") - flt(
+			doc.get("net_total") * doc.conversion_rate, doc.precision("net_total")
+		)
+		if not precision_loss:
+			return
+
 		(
 			round_off_account,
 			round_off_cost_center,
@@ -58,25 +79,19 @@ class PurchaseInvoiceGLComposer(BaseGLComposer):
 		) = get_round_off_account_and_cost_center(
 			doc.company, "Purchase Invoice", doc.name, doc.use_company_roundoff_cost_center
 		)
-
-		precision_loss = doc.get("base_net_total") - flt(
-			doc.get("net_total") * doc.conversion_rate, doc.precision("net_total")
-		)
-
-		if precision_loss:
-			gl_entries.append(
-				doc.get_gl_dict(
-					{
-						"account": round_off_account,
-						"against": doc.supplier,
-						"credit": precision_loss,
-						"cost_center": round_off_cost_center
-						if doc.use_company_roundoff_cost_center
-						else doc.cost_center or round_off_cost_center,
-						"remarks": _("Net total calculation precision loss"),
-					}
-				)
+		gl_entries.append(
+			doc.get_gl_dict(
+				{
+					"account": round_off_account,
+					"against": doc.supplier,
+					"credit": precision_loss,
+					"cost_center": round_off_cost_center
+					if doc.use_company_roundoff_cost_center
+					else doc.cost_center or round_off_cost_center,
+					"remarks": _("Net total calculation precision loss"),
+				}
 			)
+		)
 
 	def make_supplier_gl_entry(self, gl_entries):
 		doc = self.doc
@@ -161,6 +176,10 @@ class PurchaseInvoiceGLComposer(BaseGLComposer):
 			if d.category in ("Valuation", "Valuation and Total")
 			and flt(d.base_tax_amount_after_discount_amount)
 		]
+
+		receipts_with_valuation_tax_gl = get_receipts_with_gl_entries(
+			doc.get("items"), valuation_tax_accounts
+		)
 
 		exchange_rate_map, net_rate_map = get_purchase_document_details(doc)
 
@@ -407,7 +426,9 @@ class PurchaseInvoiceGLComposer(BaseGLComposer):
 								gl_entries.append(
 									self.get_gl_dict(
 										{
-											"account": doc.get_company_default("exchange_gain_loss_account"),
+											"account": get_default_account(
+												doc.company, EXCHANGE_GAIN_LOSS, required=True
+											),
 											"against": doc.supplier,
 											"credit": discrepancy_caused_by_exchange_rate_difference,
 											"cost_center": item.cost_center,
@@ -426,18 +447,10 @@ class PurchaseInvoiceGLComposer(BaseGLComposer):
 			):
 				# Post reverse entry for Stock-Received-But-Not-Billed if booked in Purchase Receipt
 				if item.purchase_receipt and valuation_tax_accounts:
-					negative_expense_booked_in_pr = frappe.get_all(
-						"GL Entry",
-						filters={
-							"voucher_type": "Purchase Receipt",
-							"voucher_no": item.purchase_receipt,
-							"account": ["in", valuation_tax_accounts],
-						},
-						pluck="name",
-					)
+					negative_expense_booked_in_pr = item.purchase_receipt in receipts_with_valuation_tax_gl
 
 					(
-						doc.get_company_default("asset_received_but_not_billed")
+						get_default_account(doc.company, ASSET_RECEIVED_BUT_NOT_BILLED, required=True)
 						if item.is_fixed_asset
 						else doc.stock_received_but_not_billed
 					)
@@ -464,9 +477,6 @@ class PurchaseInvoiceGLComposer(BaseGLComposer):
 							item.item_tax_amount, item.precision("item_tax_amount")
 						)
 
-			if item.is_fixed_asset and item.landed_cost_voucher_amount:
-				self.update_net_purchase_amount_for_linked_assets(item)
-
 	def get_provisional_accounts(self):
 		from erpnext.stock.doctype.purchase_receipt.services.provisional_accounting import (
 			get_order_billing_provisional_reversals,
@@ -484,7 +494,7 @@ class PurchaseInvoiceGLComposer(BaseGLComposer):
 			filters={"parent": ("in", linked_purchase_receipts)},
 			fields=["name", "provisional_expense_account", "qty", "base_rate", "rate"],
 		)
-		default_provisional_account = doc.get_company_default("default_provisional_account")
+		default_provisional_account = get_default_account(doc.company, PROVISIONAL, required=True)
 		provisional_accounts = {
 			d.provisional_expense_account if d.provisional_expense_account else default_provisional_account
 			for d in pr_items
@@ -544,30 +554,6 @@ class PurchaseInvoiceGLComposer(BaseGLComposer):
 				pr_detail=row.name,
 			)
 
-	def update_net_purchase_amount_for_linked_assets(self, item):
-		doc = self.doc
-		assets = frappe.db.get_all(
-			"Asset",
-			filters={
-				"purchase_invoice": doc.name,
-				"item_code": item.item_code,
-				"purchase_invoice_item": ("in", [item.name, ""]),
-			},
-			fields=["name", "asset_quantity"],
-		)
-		for asset in assets:
-			purchase_amount = (
-				flt(item.valuation_rate) * flt(item.conversion_factor or 1) * asset.asset_quantity
-			)
-			frappe.db.set_value(
-				"Asset",
-				asset.name,
-				{
-					"net_purchase_amount": purchase_amount,
-					"purchase_amount": purchase_amount,
-				},
-			)
-
 	def get_stock_variance_account(self, item):
 		"""Return the account for stock valuation difference.
 		Standard Cost items use the Purchase Price Variance account. Other items use
@@ -582,7 +568,7 @@ class PurchaseInvoiceGLComposer(BaseGLComposer):
 			return get_purchase_price_variance_account(item.item_code, self.doc.company)
 
 		# 1. Primary choice: Company Default Expense / COGS Account
-		default_expense = self.doc.get_company_default("default_expense_account", ignore_validation=True)
+		default_expense = get_default_account(self.doc.company, COST_OF_GOODS_SOLD)
 		if default_expense:
 			return default_expense
 
@@ -593,9 +579,9 @@ class PurchaseInvoiceGLComposer(BaseGLComposer):
 
 		# For non-returns, fall back to the clearing account used by Purchase Receipts.
 		stock_asset_rbnb = (
-			self.doc.get_company_default("asset_received_but_not_billed", ignore_validation=True)
+			get_default_account(self.doc.company, ASSET_RECEIVED_BUT_NOT_BILLED)
 			if item.is_fixed_asset
-			else self.doc.get_company_default("stock_received_but_not_billed", ignore_validation=True)
+			else get_default_account(self.doc.company, STOCK_RECEIVED_BUT_NOT_BILLED)
 		)
 
 		return stock_asset_rbnb or item.expense_account

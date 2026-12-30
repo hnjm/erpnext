@@ -263,7 +263,12 @@ def doc_has_references(doctype: str | None = None, docname: str | None = None):
 	if doctype in ["Sales Invoice", "Purchase Invoice"]:
 		count = frappe.db.count(
 			"Payment Ledger Entry",
-			filters={"delinked": 0, "against_voucher_no": docname, "amount": ["<", 0]},
+			filters={
+				"delinked": 0,
+				"against_voucher_no": docname,
+				"amount": ["<", 0],
+				"voucher_type": ["in", UNRECONCILABLE_DOCTYPES],
+			},
 		)
 	else:
 		count = frappe.db.count(
@@ -299,6 +304,7 @@ def get_linked_payments_for_doc(
 				(ple.delinked == 0),
 				(ple.against_voucher_no == _dn),
 				(ple.amount < 0),
+				(ple.voucher_type.isin(UNRECONCILABLE_DOCTYPES)),
 			]
 
 			res = (
@@ -384,7 +390,7 @@ def get_linked_advances(company, docname):
 	)
 
 
-@frappe.whitelist()
+@frappe.whitelist(methods=["POST"])
 def create_unreconcile_doc_for_selection(selections: str | list | None = None):
 	if selections:
 		selections = frappe.parse_json(selections)

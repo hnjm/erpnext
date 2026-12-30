@@ -41,12 +41,6 @@ frappe.ui.form.on("Company", {
 			};
 		});
 
-		frm.set_query("default_operating_cost_account", function (doc) {
-			return {
-				filters: { company: doc.name, root_type: "Expense" },
-			};
-		});
-
 		frm.set_query("default_selling_terms", function () {
 			return { filters: { selling: 1, disabled: 0 } };
 		});
@@ -207,6 +201,14 @@ frappe.ui.form.on("Company", {
 		erpnext.company.set_chart_of_accounts_options(frm);
 	},
 
+	validate: function (frm) {
+		// rows added by "Add Missing Purposes" that got no account
+		(frm.doc.default_accounts || [])
+			.filter((row) => !row.account)
+			.forEach((row) => frappe.model.clear_doc(row.doctype, row.name));
+		frm.refresh_field("default_accounts");
+	},
+
 	make_default_tax_template: function (frm) {
 		frm.call({
 			method: "create_default_tax_template",
@@ -225,6 +227,7 @@ frappe.ui.form.on("Company", {
 	delete_company_transactions: function (frm) {
 		frappe.call({
 			method: "erpnext.setup.doctype.transaction_deletion_record.transaction_deletion_record.is_deletion_doc_running",
+			type: "GET",
 			args: {
 				company: frm.doc.name,
 			},
@@ -274,6 +277,7 @@ erpnext.company.set_chart_of_accounts_options = function (frm) {
 	if (frm.doc.country) {
 		return frappe.call({
 			method: "erpnext.accounts.doctype.account.chart_of_accounts.chart_of_accounts.get_charts_for_country",
+			type: "GET",
 			args: {
 				country: frm.doc.country,
 				with_standard: true,
@@ -290,78 +294,57 @@ erpnext.company.set_chart_of_accounts_options = function (frm) {
 };
 
 erpnext.company.setup_queries = function (frm) {
-	$.each(
-		[
-			["default_bank_account", { account_type: "Bank" }],
-			["default_cash_account", { account_type: "Cash" }],
-			["default_receivable_account", { root_type: "Asset", account_type: "Receivable" }],
-			["default_payable_account", { root_type: "Liability", account_type: "Payable" }],
-			["default_expense_account", { root_type: "Expense" }],
-			["default_income_account", { root_type: "Income" }],
-			["round_off_account", { root_type: ["in", ["Expense", "Income"]] }],
-			["round_off_for_opening", { root_type: "Liability", account_type: "Round Off for Opening" }],
-			["write_off_account", { root_type: "Expense" }],
-			["bank_charges_account", { root_type: "Expense" }],
-			["default_deferred_expense_account", {}],
-			["default_deferred_revenue_account", {}],
-			["default_discount_account", {}],
-			["discount_allowed_account", { root_type: "Expense" }],
-			["discount_received_account", { root_type: "Income" }],
-			["exchange_gain_loss_account", { root_type: ["in", ["Expense", "Income"]] }],
-			["exchange_gain_account", { root_type: ["in", ["Expense", "Income"]] }],
-			["exchange_loss_account", { root_type: ["in", ["Expense", "Income"]] }],
-			[
-				"unrealized_exchange_gain_loss_account",
-				{ root_type: ["in", ["Expense", "Income", "Equity", "Liability"]] },
-			],
-			[
-				"accumulated_depreciation_account",
-				{ root_type: "Asset", account_type: "Accumulated Depreciation" },
-			],
-			["depreciation_expense_account", { root_type: "Expense", account_type: "Depreciation" }],
-			["disposal_account", { report_type: "Profit and Loss" }],
-			["default_inventory_account", { account_type: "Stock" }],
-			["purchase_expense_account", { root_type: "Expense" }],
-			["purchase_expense_contra_account", { root_type: "Expense" }],
-			["cost_center", {}],
-			["round_off_cost_center", {}],
-			["depreciation_cost_center", {}],
-			["capital_work_in_progress_account", { account_type: "Capital Work in Progress" }],
-			["asset_received_but_not_billed", { account_type: "Asset Received But Not Billed" }],
-			["unrealized_profit_loss_account", { root_type: ["in", ["Liability", "Asset"]] }],
-			["default_provisional_account", { root_type: ["in", ["Liability", "Asset"]] }],
-			["default_advance_received_account", { root_type: "Liability", account_type: "Receivable" }],
-			["default_advance_paid_account", { root_type: "Asset", account_type: "Payable" }],
-			["service_expense_account", { root_type: "Expense" }],
-			["expenses_added_to_stock_account", { root_type: "Expense" }],
-			["expenses_added_to_stock_contra_account", { root_type: "Expense" }],
-		],
-		function (i, v) {
-			erpnext.company.set_custom_query(frm, v);
-		}
-	);
+	["cost_center", "round_off_cost_center", "depreciation_cost_center"].forEach((fieldname) => {
+		erpnext.company.set_custom_query(frm, [fieldname, {}]);
+	});
 
-	if (frm.doc.enable_perpetual_inventory) {
-		$.each(
-			[
-				["stock_adjustment_account", { root_type: "Expense", account_type: "Stock Adjustment" }],
-				[
-					"stock_received_but_not_billed",
-					{ root_type: "Liability", account_type: "Stock Received But Not Billed" },
-				],
-				[
-					"stock_delivered_but_not_billed",
-					{ root_type: "Asset", account_type: "Stock Delivered But Not Billed" },
-				],
-				[
-					"service_received_but_not_billed",
-					{ root_type: "Liability", account_type: "Service Received But Not Billed" },
-				],
-			],
-			function (i, v) {
-				erpnext.company.set_custom_query(frm, v);
-			}
+	erpnext.company.get_purpose_options().then((purposes) => {
+		erpnext.company.setup_default_accounts(frm, purposes);
+	});
+};
+
+erpnext.company.get_purpose_options = function () {
+	if (!erpnext.company.purpose_options) {
+		erpnext.company.purpose_options = frappe.xcall(
+			"erpnext.accounts.default_accounts.get_purpose_options",
+			null,
+			"GET"
 		);
+	}
+	return erpnext.company.purpose_options;
+};
+
+erpnext.company.setup_default_accounts = function (frm, purposes) {
+	// the purpose stores the key, for example "RECEIVABLE", and shows the label
+	const purpose_options = purposes.map((purpose) => ({
+		value: purpose.value,
+		label: purpose.label,
+		description: purpose.description,
+	}));
+	const labels = Object.fromEntries(purposes.map((purpose) => [purpose.value, purpose.label]));
+	frappe.meta.get_docfield("Company Default Account", "purpose").formatter = (value) =>
+		labels[value] || value;
+
+	const grid = frm.fields_dict.default_accounts.grid;
+	grid.update_docfield_property("purpose", "options", purpose_options);
+	frm.refresh_field("default_accounts");
+
+	frm.set_query("account", "default_accounts", function (doc, cdt, cdn) {
+		const row = locals[cdt][cdn];
+		const purpose = purposes.find((purpose) => purpose.value === row.purpose);
+		return {
+			filters: { company: doc.name, is_group: 0, ...(purpose ? purpose.filters : {}) },
+		};
+	});
+
+	if (!frm.is_new() && frm.has_perm("write")) {
+		grid.add_custom_button(__("Add Missing Purposes"), () => {
+			const existing = new Set((frm.doc.default_accounts || []).map((row) => row.purpose));
+			purposes
+				.filter((purpose) => !existing.has(purpose.value))
+				.forEach((purpose) => frm.add_child("default_accounts", { purpose: purpose.value }));
+			frm.refresh_field("default_accounts");
+		});
 	}
 };
 

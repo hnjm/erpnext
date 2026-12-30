@@ -9,6 +9,7 @@ from frappe.query_builder.functions import Sum
 from frappe.utils import (
 	add_days,
 	add_months,
+	cint,
 	flt,
 	get_first_day,
 	getdate,
@@ -18,10 +19,12 @@ from frappe.utils import (
 	today,
 )
 
+from erpnext.accounts.default_accounts import COST_OF_GOODS_SOLD, get_default_account, set_default_account
 from erpnext.assets.doctype.asset.asset import (
 	get_asset_account,
 	get_asset_value_after_depreciation,
 )
+from erpnext.assets.doctype.asset.depreciation import post_depreciation_entries
 from erpnext.assets.doctype.asset.mapper import (
 	make_sales_invoice,
 )
@@ -73,6 +76,13 @@ class TestAssetRepair(ERPNextTestSuite):
 		asset_repair = frappe.new_doc("Asset Repair")
 		asset_repair.update({"company": "_Test Company", "asset": asset.name, "asset_name": asset.asset_name})
 		self.assertRaises(frappe.ValidationError, asset_repair.save)
+
+	def test_draft_asset_cannot_be_repaired(self):
+		asset = create_asset()
+
+		asset_repair = frappe.new_doc("Asset Repair")
+		asset_repair.update({"company": asset.company, "asset": asset.name, "failure_date": nowdate()})
+		self.assertRaisesRegex(frappe.ValidationError, "must be submitted", asset_repair.save)
 
 	def test_capitalized_asset_cannot_be_repaired(self):
 		asset = create_asset(submit=1)
@@ -323,7 +333,13 @@ class TestAssetRepair(ERPNextTestSuite):
 		self.assertEqual(increase_in_asset_value, 0)
 
 	def test_increase_in_asset_value_due_to_repair_cost_capitalisation(self):
-		asset = create_asset(calculate_depreciation=1, submit=1)
+		asset = create_asset(
+			calculate_depreciation=1,
+			opening_accumulated_depreciation=500,
+			opening_number_of_booked_depreciations=1,
+			depreciation_start_date="2021-12-31",
+			submit=1,
+		)
 		initial_asset_value = get_asset_value_after_depreciation(asset.name)
 		asset_repair = create_asset_repair(
 			asset=asset,
@@ -336,7 +352,13 @@ class TestAssetRepair(ERPNextTestSuite):
 
 		increase_in_asset_value = get_asset_value_after_depreciation(asset.name) - initial_asset_value
 		self.assertEqual(asset_repair.repair_cost, increase_in_asset_value)
-		self.assertNotEqual(asset.status, "Out of Order")
+		self.assertEqual(asset.value_after_depreciation, asset.finance_books[0].value_after_depreciation)
+		# repair lifts the value above the purchase amount, but the asset is still partly depreciated
+		self.assertEqual(asset.status, "Partially Depreciated")
+
+		asset_repair.cancel()
+		asset.reload()
+		self.assertEqual(asset.value_after_depreciation, asset.finance_books[0].value_after_depreciation)
 
 	def test_purchase_invoice(self):
 		asset_repair = create_asset_repair(
@@ -442,6 +464,69 @@ class TestAssetRepair(ERPNextTestSuite):
 			asset_repair_module.get_unallocated_repair_cost(pi.name, "Administrative Expenses - _TC"), 0
 		)
 
+	def test_repair_cost_excludes_returned_amount(self):
+		from erpnext.accounts.doctype.purchase_invoice.test_purchase_invoice import make_purchase_invoice
+		from erpnext.controllers.sales_and_purchase_return import make_return_doc
+
+		expense_account = "Administrative Expenses - _TC"
+		asset = create_asset(item_code="Macbook Pro", submit=1)
+		pi = make_purchase_invoice(
+			company=asset.company,
+			item="_Test Non Stock Item",
+			expense_account=expense_account,
+			cost_center="Main - _TC",
+			qty=2,
+			rate=1000,
+		)
+
+		debit_note = make_return_doc("Purchase Invoice", pi.name)
+		debit_note.items[0].qty = -1
+		debit_note.submit()
+		self.assertEqual(asset_repair_module.get_unallocated_repair_cost(pi.name, expense_account), 1000)
+
+		asset_repair = frappe.new_doc("Asset Repair")
+		asset_repair.update(
+			{
+				"asset": asset.name,
+				"failure_date": nowdate(),
+				"company": asset.company,
+				"capitalize_repair_cost": 1,
+				"repair_status": "Completed",
+				"completion_date": nowdate(),
+			}
+		)
+		asset_repair.append(
+			"invoices", {"purchase_invoice": pi.name, "expense_account": expense_account, "repair_cost": 1500}
+		)
+		self.assertRaises(frappe.ValidationError, asset_repair.submit)
+
+		asset_repair.invoices[0].repair_cost = 1000
+		asset_repair.submit()
+
+		debit_note = make_return_doc("Purchase Invoice", pi.name)
+		debit_note.items[0].qty = -1
+		self.assertRaises(frappe.ValidationError, debit_note.submit)
+
+		# a repair that doesn't capitalize leaves the expense in place, so it doesn't limit returns
+		other_pi = make_purchase_invoice(
+			item="_Test Non Stock Item", expense_account=expense_account, cost_center="Main - _TC"
+		)
+		asset_repair = frappe.copy_doc(asset_repair)
+		asset_repair.capitalize_repair_cost = 0
+		asset_repair.invoices[0].purchase_invoice = other_pi.name
+		asset_repair.invoices[0].repair_cost = other_pi.items[0].amount
+		asset_repair.submit()
+
+		make_return_doc("Purchase Invoice", other_pi.name).submit()
+
+		# with no repair on the invoice, a debit note that nets an account below 0 must still pass
+		other_pi = make_purchase_invoice(
+			item="_Test Non Stock Item", expense_account=expense_account, cost_center="Main - _TC"
+		)
+		debit_note = make_return_doc("Purchase Invoice", other_pi.name)
+		debit_note.items[0].expense_account = "Miscellaneous Expenses - _TC"
+		debit_note.submit()
+
 	def test_gl_entries_with_perpetual_inventory(self):
 		company = "_Test Company with perpetual inventory"
 		set_depreciation_settings_in_company(company)
@@ -469,7 +554,7 @@ class TestAssetRepair(ERPNextTestSuite):
 			pi_expense_account1="Administrative Expenses - TCP1",
 			pi_expense_account2="Legal Expenses - TCP1",
 			item="_Test Non Stock Item",
-			increase_in_asset_life=1,
+			increase_in_asset_life=12,
 			submit=1,
 		)
 
@@ -504,11 +589,11 @@ class TestAssetRepair(ERPNextTestSuite):
 			self.assertEqual(expected_values[d.account][1], d.credit)
 
 	def test_gl_entries_with_periodical_inventory(self):
-		frappe.db.set_value("Company", "_Test Company", "default_expense_account", "Cost of Goods Sold - _TC")
+		set_default_account("_Test Company", COST_OF_GOODS_SOLD, "Cost of Goods Sold - _TC")
 		asset_repair = create_asset_repair(
 			capitalize_repair_cost=1,
 			stock_consumption=1,
-			increase_in_asset_life=1,
+			increase_in_asset_life=12,
 			item="_Test Non Stock Item",
 			submit=1,
 		)
@@ -526,9 +611,7 @@ class TestAssetRepair(ERPNextTestSuite):
 		fixed_asset_account = get_asset_account(
 			"fixed_asset_account", asset=asset_repair.asset, company=asset_repair.company
 		)
-		default_expense_account = frappe.get_cached_value(
-			"Company", asset_repair.company, "default_expense_account"
-		)
+		default_expense_account = get_default_account(asset_repair.company, COST_OF_GOODS_SOLD)
 		pi_expense_accounts = [pi.expense_account for pi in asset_repair.invoices]
 
 		expected_values = {
@@ -543,32 +626,64 @@ class TestAssetRepair(ERPNextTestSuite):
 			self.assertEqual(expected_values[d.account][1], d.credit)
 
 	def test_increase_in_asset_life(self):
-		asset = create_asset(calculate_depreciation=1, submit=1)
+		# rows stop at the end of the extended life; a part period gives a short last row
+		for asset_args, increase, booked_until, row_count, last_date, last_row_share in (
+			(("2025-04-01", "2025-04-30", 12, 1), 12, None, 24, "2027-03-31", 1),
+			(("2025-04-15", "2025-04-30", 12, 1), 12, None, 25, "2027-04-15", None),
+			(("2025-04-01", "2025-04-30", 12, 1), 2, "2025-05-31", 14, "2026-05-31", 1),
+			(("2025-04-01", "2026-03-31", 5, 12), 6, None, 6, "2030-09-30", 1 / 2),
+			(("2025-04-01", "2025-06-30", 4, 3), 4, None, 6, "2026-07-31", 1 / 3),
+			(("2025-06-30", "2025-06-30", 12, 1), 2, None, 15, "2026-08-31", None),
+			(("2025-03-01", "2025-03-30", 12, 1), 2, None, 14, "2026-04-30", 1),
+		):
+			with self.subTest(asset_args=asset_args, increase=increase):
+				(
+					available_for_use_date,
+					depreciation_start_date,
+					number_of_depreciations,
+					frequency,
+				) = asset_args
+				asset = create_asset(
+					calculate_depreciation=1,
+					purchase_date=available_for_use_date,
+					available_for_use_date=available_for_use_date,
+					depreciation_start_date=depreciation_start_date,
+					total_number_of_depreciations=number_of_depreciations,
+					frequency_of_depreciation=frequency,
+					submit=1,
+				)
+				if booked_until:
+					post_depreciation_entries(date=booked_until)
 
-		first_asset_depr_schedule = get_asset_depr_schedule_doc(asset.name, "Active")
-		self.assertEqual(first_asset_depr_schedule.status, "Active")
+				first_asset_depr_schedule = get_asset_depr_schedule_doc(asset.name, "Active")
+				create_asset_repair(
+					asset=asset,
+					capitalize_repair_cost=1,
+					item="_Test Non Stock Item",
+					submit=1,
+					increase_in_asset_life=increase,
+				)
 
-		initial_num_of_depreciations = num_of_depreciations(asset)
-		create_asset_repair(
-			asset=asset,
-			capitalize_repair_cost=1,
-			item="_Test Non Stock Item",
-			submit=1,
-			increase_in_asset_life=1,
-		)
+				asset.reload()
+				first_asset_depr_schedule.load_from_db()
+				self.assertEqual(first_asset_depr_schedule.status, "Cancelled")
 
-		asset.reload()
-		first_asset_depr_schedule.load_from_db()
+				schedule = get_asset_depr_schedule_doc(asset.name, "Active").get("depreciation_schedule")
+				self.assertEqual(len(schedule), row_count)
+				self.assertEqual(getdate(schedule[-1].schedule_date), getdate(last_date))
 
-		second_asset_depr_schedule = get_asset_depr_schedule_doc(asset.name, "Active")
-		self.assertEqual(second_asset_depr_schedule.status, "Active")
-		self.assertEqual(first_asset_depr_schedule.status, "Cancelled")
-
-		self.assertEqual((initial_num_of_depreciations + 1), num_of_depreciations(asset))
-		self.assertEqual(
-			second_asset_depr_schedule.get("depreciation_schedule")[-1].accumulated_depreciation_amount,
-			asset.finance_books[0].value_after_depreciation,
-		)
+				booked_amount = sum(row.depreciation_amount for row in schedule if row.journal_entry)
+				self.assertAlmostEqual(
+					schedule[-1].accumulated_depreciation_amount,
+					asset.finance_books[0].value_after_depreciation + booked_amount,
+					places=2,
+				)
+				if last_row_share:
+					self.assertAlmostEqual(
+						schedule[-1].depreciation_amount,
+						schedule[-2].depreciation_amount * last_row_share,
+						delta=1,
+					)
 
 	def test_asset_repiar_link_in_stock_entry(self):
 		asset = create_asset(calculate_depreciation=1, submit=1)
@@ -823,12 +938,6 @@ def make_capitalized_repair(asset, purchase_invoice: str):
 	return asset_repair.insert()
 
 
-def num_of_depreciations(asset):
-	return asset.finance_books[0].total_number_of_depreciations + (
-		asset.finance_books[0].increase_in_asset_life / 12
-	)
-
-
 def create_asset_repair(**args):
 	from erpnext.accounts.doctype.purchase_invoice.test_purchase_invoice import make_purchase_invoice
 	from erpnext.stock.doctype.warehouse.test_warehouse import create_warehouse
@@ -916,7 +1025,7 @@ def create_asset_repair(**args):
 		if args.capitalize_repair_cost:
 			asset_repair.capitalize_repair_cost = 1
 			if asset.calculate_depreciation and args.increase_in_asset_life:
-				asset_repair.increase_in_asset_life = 12
+				asset_repair.increase_in_asset_life = cint(args.increase_in_asset_life)
 			pi1 = make_purchase_invoice(
 				company=asset.company,
 				item=args.item or "_Test Item",

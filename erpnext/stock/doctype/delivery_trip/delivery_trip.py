@@ -10,6 +10,8 @@ from frappe.contacts.doctype.address.address import get_address_display
 from frappe.model.document import Document
 from frappe.utils import cint, cstr, flt, get_datetime, get_link_to_form, getdate
 
+from erpnext.setup.doctype.employee.employee import get_linked_user_email
+
 
 class DeliveryTrip(Document):
 	# begin: auto-generated types
@@ -363,13 +365,14 @@ class DeliveryTrip(Document):
 		Returns:
 		        (dict): Route legs and, if `optimize` is `True`, optimized waypoint order
 		"""
-		if not frappe.db.get_single_value("Google Settings", "api_key"):
+		api_key = frappe.get_single("Google Settings").get_password("api_key", raise_exception=False)
+		if not api_key:
 			frappe.throw(_("Enter API key in Google Settings."))
 
 		import googlemaps
 
 		try:
-			maps_client = googlemaps.Client(key=frappe.db.get_single_value("Google Settings", "api_key"))
+			maps_client = googlemaps.Client(key=api_key)
 		except Exception as e:
 			frappe.throw(e)
 
@@ -609,7 +612,7 @@ def get_driver_email(driver: str):
 	frappe.has_permission("Driver", "select", doc=driver, throw=True)
 
 	driver_data = frappe.db.get_value("Driver", driver, ["user", "employee"], as_dict=True)
-	email = driver_data.user
+	email = get_linked_user_email(driver_data.user)
 	if (
 		not email
 		and driver_data.employee

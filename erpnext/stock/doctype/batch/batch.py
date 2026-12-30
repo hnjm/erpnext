@@ -13,11 +13,9 @@ from frappe.utils import cint, cstr, flt, get_link_to_form, nowtime, today
 from frappe.utils.data import DateTimeLikeObject, add_days
 
 import erpnext
-from erpnext.stock.doctype.serial_and_batch_bundle.serial_and_batch_bundle import (
-	combine_datetime,
-	get_batch_qty_for_stock,
-)
+from erpnext.stock.serial_batch_bundle.availability.batches import get_batch_qty_for_stock
 from erpnext.stock.serial_batch_identity import SerialBatchIdentity
+from erpnext.stock.utils import get_combine_datetime
 
 
 class UnableToSelectBatchError(frappe.ValidationError):
@@ -137,7 +135,7 @@ class Batch(Document):
 		if self.batch_id:
 			return
 
-		create_new_batch, batch_number_series = frappe.db.get_value(
+		create_new_batch, batch_number_series = frappe.get_cached_value(
 			"Item", self.item, ["create_new_batch", "batch_number_series"]
 		)
 
@@ -165,10 +163,11 @@ class Batch(Document):
 	def validate(self):
 		self.item_has_batch_enabled()
 		self.set_batchwise_valuation()
+		self.set_manufacturing_date()
 		self.validate_from_to_dates("manufacturing_date", "expiry_date")
 
 	def item_has_batch_enabled(self):
-		if frappe.db.get_value("Item", self.item, "has_batch_no") == 0:
+		if frappe.get_cached_value("Item", self.item, "has_batch_no") == 0:
 			frappe.throw(_("The selected item cannot have Batch"))
 
 	@frappe.whitelist()
@@ -202,7 +201,9 @@ class Batch(Document):
 			and self.reference_name
 			and frappe.get_meta(self.reference_doctype).has_field("company")
 		):
-			if company := frappe.db.get_value(self.reference_doctype, self.reference_name, "company"):
+			if company := frappe.db.get_value(
+				self.reference_doctype, self.reference_name, "company", cache=True
+			):
 				return company
 
 		return erpnext.get_default_company()
@@ -222,7 +223,6 @@ class Batch(Document):
 			self.use_batchwise_valuation = 1
 
 	def before_save(self):
-		self.set_manufacturing_date()
 		self.set_expiry_date()
 
 	def set_manufacturing_date(self):
@@ -241,7 +241,7 @@ class Batch(Document):
 		self.manufacturing_date = self.manufacturing_date or today()
 
 	def set_expiry_date(self):
-		has_expiry_date, shelf_life_in_days = frappe.db.get_value(
+		has_expiry_date, shelf_life_in_days = frappe.get_cached_value(
 			"Item", self.item, ["has_expiry_date", "shelf_life_in_days"]
 		)
 
@@ -435,7 +435,7 @@ def make_batch_bundle(
 			{
 				"item_code": item_code,
 				"warehouse": warehouse,
-				"posting_datetime": combine_datetime(today(), nowtime()),
+				"posting_datetime": get_combine_datetime(today(), nowtime()),
 				"voucher_type": "Stock Entry",
 				"qty": qty,
 				"type_of_transaction": type_of_transaction,
@@ -460,7 +460,7 @@ def make_split_serial_bundle(item_code, warehouse, company, from_bundle_id, batc
 			"company": company,
 			"voucher_type": "Stock Entry",
 			"type_of_transaction": "Inward",
-			"posting_datetime": combine_datetime(today(), nowtime()),
+			"posting_datetime": get_combine_datetime(today(), nowtime()),
 			"entries": [
 				{"serial_no": serial_no, "batch_no": batch_no, "qty": 1}
 				for serial_no in get_serial_nos(from_bundle_id)
@@ -487,7 +487,7 @@ def validate_serial_no_with_batch(serial_nos, item_code):
 
 
 def make_batch(kwargs):
-	if frappe.db.get_value("Item", kwargs.item, "has_batch_no"):
+	if frappe.get_cached_value("Item", kwargs.item, "has_batch_no"):
 		kwargs.doctype = "Batch"
 		# auto-created like serial nos, so the voucher's user needs no Batch permissions
 		return frappe.get_doc(kwargs).insert(ignore_permissions=True).name
@@ -527,13 +527,13 @@ def get_pos_reserved_batch_qty(filters: dict | str):
 
 
 def get_available_batches(kwargs):
-	from erpnext.stock.doctype.serial_and_batch_bundle.serial_and_batch_bundle import (
-		combine_datetime,
-		get_auto_batch_nos,
-	)
+	from erpnext.stock.serial_batch_bundle.availability.batches import get_auto_batch_nos
+	from erpnext.stock.utils import get_combine_datetime
 
 	if kwargs.get("posting_date"):
-		kwargs["posting_datetime"] = combine_datetime(kwargs.get("posting_date"), kwargs.get("posting_time"))
+		kwargs["posting_datetime"] = get_combine_datetime(
+			kwargs.get("posting_date"), kwargs.get("posting_time")
+		)
 
 	batchwise_qty = OrderedDict()
 

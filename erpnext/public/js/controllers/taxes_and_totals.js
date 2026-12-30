@@ -8,7 +8,7 @@ const NOT_APPLICABLE_TAX = "N/A";
 // base, so the client preview matches the server for custom charge types.
 erpnext.taxable_base_resolvers = erpnext.taxable_base_resolvers || {};
 
-erpnext.taxes_and_totals = class TaxesAndTotals extends erpnext.payments {
+erpnext.taxes_and_totals = class TaxesAndTotals extends erpnext.stock.StockController {
 	setup() {
 		this.fetch_round_off_accounts();
 	}
@@ -346,6 +346,7 @@ erpnext.taxes_and_totals = class TaxesAndTotals extends erpnext.payments {
 		if (me.frm.doc.company) {
 			frappe.call({
 				method: "erpnext.controllers.taxes_and_totals.get_round_off_applicable_accounts",
+				type: "QUERY",
 				args: {
 					company: me.frm.doc.company,
 					account_list: frappe.flags.round_off_applicable_accounts,
@@ -362,6 +363,7 @@ erpnext.taxes_and_totals = class TaxesAndTotals extends erpnext.payments {
 
 		frappe.call({
 			method: "erpnext.controllers.taxes_and_totals.get_rounding_tax_settings",
+			type: "GET",
 			callback: function (r) {
 				frappe.flags.round_row_wise_tax = r.message;
 			},
@@ -428,7 +430,10 @@ erpnext.taxes_and_totals = class TaxesAndTotals extends erpnext.payments {
 					net_total.rounded += item.net_amount;
 				}
 
-				item.net_rate = item.qty ? flt(item.net_amount / item.qty, precision("net_rate", item)) : 0;
+				const billed_qty = me.get_billed_qty(item);
+				item.net_rate = billed_qty
+					? flt(item.net_amount / billed_qty, precision("net_rate", item))
+					: 0;
 
 				me.set_in_company_currency(item, ["net_rate", "net_amount"]);
 			}
@@ -783,8 +788,8 @@ erpnext.taxes_and_totals = class TaxesAndTotals extends erpnext.payments {
 
 	round_off_totals(tax) {
 		if (frappe.flags.round_off_applicable_accounts.includes(tax.account_head)) {
-			tax.tax_amount = Math.round(tax.tax_amount);
-			tax.tax_amount_after_discount_amount = Math.round(tax.tax_amount_after_discount_amount);
+			tax.tax_amount = flt(tax.tax_amount, 0);
+			tax.tax_amount_after_discount_amount = flt(tax.tax_amount_after_discount_amount, 0);
 		}
 
 		tax.tax_amount = flt(tax.tax_amount, precision("tax_amount", tax));
@@ -797,8 +802,8 @@ erpnext.taxes_and_totals = class TaxesAndTotals extends erpnext.payments {
 
 	round_off_base_values(tax) {
 		if (frappe.flags.round_off_applicable_accounts.includes(tax.account_head)) {
-			tax.base_tax_amount = Math.round(tax.base_tax_amount);
-			tax.base_tax_amount_after_discount_amount = Math.round(tax.base_tax_amount_after_discount_amount);
+			tax.base_tax_amount = flt(tax.base_tax_amount, 0);
+			tax.base_tax_amount_after_discount_amount = flt(tax.base_tax_amount_after_discount_amount, 0);
 		}
 	}
 
@@ -812,6 +817,9 @@ erpnext.taxes_and_totals = class TaxesAndTotals extends erpnext.payments {
 
 	adjust_grand_total_for_inclusive_tax() {
 		var me = this;
+
+		// a net total discount also lowers the tax, so the inclusive total has nothing to match
+		if (me.discount_amount_applied && me.frm.doc.apply_discount_on === "Net Total") return;
 
 		// if any inclusive taxes and diff
 		if (this.frm.doc["taxes"] && this.frm.doc["taxes"].length) {
@@ -1022,6 +1030,7 @@ erpnext.taxes_and_totals = class TaxesAndTotals extends erpnext.payments {
 	apply_discount_amount() {
 		var me = this;
 		this.frm.doc.base_discount_amount = 0.0;
+		this.clear_distributed_discount();
 
 		if (this.frm.doc.discount_amount) {
 			if (!this.frm.doc.apply_discount_on) frappe.throw(__("Please select Apply Discount On"));
@@ -1061,7 +1070,13 @@ erpnext.taxes_and_totals = class TaxesAndTotals extends erpnext.payments {
 						(flt(me.frm.doc.discount_amount) * net_amount) / total_for_discount_amount;
 					item._unrounded_net_amount = use_unrounded_net ? adjusted_net_amount : null;
 					net_total.unrounded += adjusted_net_amount;
+					const distributed_amount =
+						item.net_amount - flt(adjusted_net_amount, precision("net_amount", item));
 					item.net_amount = flt(adjusted_net_amount, precision("net_amount", item));
+					item.distributed_discount_amount = flt(
+						distributed_amount,
+						precision("distributed_discount_amount", item)
+					);
 					net_total.rounded += item.net_amount;
 
 					// discount amount rounding adjustment
@@ -1075,10 +1090,16 @@ erpnext.taxes_and_totals = class TaxesAndTotals extends erpnext.payments {
 							item.net_amount + rounding_difference,
 							precision("net_amount", item)
 						);
+						// net_amount went up by rounding_difference, so its discount share goes down
+						item.distributed_discount_amount = flt(
+							distributed_amount - rounding_difference,
+							precision("distributed_discount_amount", item)
+						);
 						net_total.rounded += rounding_difference;
 					}
-					item.net_rate = item.qty
-						? flt(item.net_amount / item.qty, precision("net_rate", item))
+					const billed_qty = me.get_billed_qty(item);
+					item.net_rate = billed_qty
+						? flt(item.net_amount / billed_qty, precision("net_rate", item))
 						: 0;
 					me.set_in_company_currency(item, ["net_rate", "net_amount"]);
 				});
@@ -1086,6 +1107,12 @@ erpnext.taxes_and_totals = class TaxesAndTotals extends erpnext.payments {
 				this.discount_amount_applied = true;
 				this._calculate_taxes_and_totals();
 			}
+		}
+	}
+
+	clear_distributed_discount() {
+		for (const item of this.frm._items || []) {
+			item.distributed_discount_amount = 0;
 		}
 	}
 
@@ -1113,8 +1140,17 @@ erpnext.taxes_and_totals = class TaxesAndTotals extends erpnext.payments {
 				return;
 			}
 
-			const base_row = actual_taxes_dict[tax.row_id];
-			if (!base_row) return;
+			// record every row: a Previous Row Total row can refer to any row whose
+			// running total holds an actual charge
+			let base_row;
+			if (["On Previous Row Amount", "On Previous Row Total"].includes(tax.charge_type)) {
+				base_row = actual_taxes_dict[cint(tax.row_id)];
+			}
+
+			if (!base_row) {
+				update_actual_taxes_dict(tax, 0);
+				return;
+			}
 
 			// if charge type is 'On Previous Row Amount', calculate tax on previous row amount
 			// else (On Previous Row Total) calculate tax on cumulative total
@@ -1212,8 +1248,11 @@ erpnext.taxes_and_totals = class TaxesAndTotals extends erpnext.payments {
 			let change_amount = in_party_currency
 				? this.frm.doc.change_amount
 				: this.frm.doc.base_change_amount;
+			let change_adjustment = in_party_currency
+				? this.frm.doc.change_adjustment
+				: this.frm.doc.base_change_adjustment;
 			this.frm.doc.outstanding_amount = flt(
-				total_amount_to_pay - flt(paid_amount) + flt(change_amount),
+				total_amount_to_pay - flt(paid_amount) + flt(change_amount) + flt(change_adjustment),
 				precision("outstanding_amount")
 			);
 		}
@@ -1221,24 +1260,16 @@ erpnext.taxes_and_totals = class TaxesAndTotals extends erpnext.payments {
 
 	async set_total_amount_to_default_mop() {
 		let grand_total = this.frm.doc.rounded_total || this.frm.doc.grand_total;
-		let base_grand_total = this.frm.doc.base_rounded_total || this.frm.doc.base_grand_total;
-		let total_amount_to_pay, amount_precision;
-
-		if (this.frm.doc.party_account_currency == this.frm.doc.currency) {
-			amount_precision = precision("grand_total");
-			total_amount_to_pay = flt(
-				grand_total - this.frm.doc.total_advance - this.frm.doc.write_off_amount,
-				amount_precision
-			);
-		} else {
-			amount_precision = precision("base_grand_total");
-			total_amount_to_pay = flt(
-				flt(base_grand_total, amount_precision) -
-					this.frm.doc.total_advance -
-					this.frm.doc.base_write_off_amount,
-				amount_precision
-			);
-		}
+		// payment rows are in invoice currency; total_advance is in party account currency
+		let total_advance =
+			this.frm.doc.party_account_currency == this.frm.doc.currency
+				? this.frm.doc.total_advance
+				: this.frm.doc.total_advance / this.frm.doc.conversion_rate;
+		let amount_precision = precision("grand_total");
+		let total_amount_to_pay = flt(
+			grand_total - total_advance - this.frm.doc.write_off_amount,
+			amount_precision
+		);
 
 		/*
 		During returns, if an user select mode of payment other than
@@ -1263,6 +1294,7 @@ erpnext.taxes_and_totals = class TaxesAndTotals extends erpnext.payments {
 		if (this.frm.doc.return_against) {
 			let { message: return_against_mop } = await frappe.call({
 				method: "erpnext.controllers.sales_and_purchase_return.get_payment_data",
+				type: "GET",
 				args: {
 					invoice: this.frm.doc.return_against,
 				},
@@ -1366,22 +1398,40 @@ erpnext.taxes_and_totals = class TaxesAndTotals extends erpnext.payments {
 		var grand_total = this.frm.doc.rounded_total || this.frm.doc.grand_total;
 		var base_grand_total = this.frm.doc.base_rounded_total || this.frm.doc.base_grand_total;
 
+		// a POS Invoice gives change out of the write-off as well, as it does on the server
+		let write_off = 0.0;
+		let base_write_off = 0.0;
+		if (this.frm.doc.doctype == "POS Invoice") {
+			write_off = flt(this.frm.doc.write_off_amount);
+			base_write_off = flt(this.frm.doc.base_write_off_amount);
+		}
+
 		if (
 			["Sales Invoice", "POS Invoice"].includes(this.frm.doc.doctype) &&
-			this.frm.doc.paid_amount > grand_total &&
+			this.frm.doc.paid_amount + write_off > grand_total &&
 			!this.frm.doc.is_return
 		) {
 			var payment_types = $.map(this.frm.doc.payments, function (d) {
 				return d.type;
 			});
 			if (payment_types.includes("Cash")) {
+				// change kept by the store (positive) or extra change given (negative)
+				let change_adjustment = flt(this.frm.doc.change_adjustment);
+				this.frm.doc.base_change_adjustment = flt(
+					change_adjustment * this.frm.doc.conversion_rate,
+					precision("base_change_adjustment")
+				);
+
 				this.frm.doc.change_amount = flt(
-					this.frm.doc.paid_amount - grand_total,
+					this.frm.doc.paid_amount - grand_total + write_off - change_adjustment,
 					precision("change_amount")
 				);
 
 				this.frm.doc.base_change_amount = flt(
-					this.frm.doc.base_paid_amount - base_grand_total,
+					this.frm.doc.base_paid_amount -
+						base_grand_total +
+						base_write_off -
+						this.frm.doc.base_change_adjustment,
 					precision("base_change_amount")
 				);
 			}

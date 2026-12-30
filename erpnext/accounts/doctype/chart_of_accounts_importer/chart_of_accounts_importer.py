@@ -4,12 +4,10 @@
 
 import csv
 import os
-from functools import reduce
 
 import frappe
 from frappe import _
 from frappe.core.doctype.file.utils import find_file_by_url
-from frappe.desk.form.linked_with import get_linked_fields
 from frappe.model.document import Document
 from frappe.utils import cint, cstr
 from frappe.utils.csvutils import UnicodeWriter
@@ -18,6 +16,7 @@ from frappe.utils.xlsxutils import (
 	read_xlsx_file_from_attached_file,
 )
 
+from erpnext.accounts.default_accounts import CASH, PAYABLE, PROVISIONAL, RECEIVABLE
 from erpnext.accounts.doctype.account.chart_of_accounts.chart_of_accounts import (
 	build_tree_from_json,
 	create_charts,
@@ -217,17 +216,12 @@ def build_forest(data):
 	"""
 	validate_columns(data)
 
-	# set the value of nested dictionary
-	def set_nested(d, path, value):
-		reduce(lambda d, k: d.setdefault(k, {}), path[:-1], d)[path[-1]] = value
-		return d
-
-	# returns the path of any node in list format
-	def return_parent(parent_accounts, child):
-		path = []
-		while child:
-			if child in path:
+	def return_parent(parent_accounts, child, placed):
+		path, seen = [], set()
+		while child and child not in placed:
+			if child in seen:
 				frappe.throw(_("Circular reference found for account {0}").format(frappe.bold(child)))
+			seen.add(child)
 			path.append(child)
 			parent_account = parent_accounts[child]
 			if parent_account == child:
@@ -293,13 +287,13 @@ def build_forest(data):
 	if error_messages:
 		frappe.throw("<br>".join(error_messages))
 
-	out = {}
+	out, placed = {}, set()
 	for account_name in charts_map:
-		path = return_parent(parent_accounts, account_name)[::-1]
-		for n, account_name in enumerate(path):
-			set_nested(
-				out, path[: n + 1], charts_map[account_name]
-			)  # setting the value of nested dictionary.
+		for node in reversed(return_parent(parent_accounts, account_name, placed)):
+			parent_account = parent_accounts[node]
+			siblings = charts_map[parent_account] if parent_account in placed else out
+			siblings[node] = charts_map[node]
+			placed.add(node)
 
 	return out
 
@@ -408,7 +402,7 @@ def validate_accounts(file_doc: Document, extension: str):
 
 	account_types = {account.get("account_type") for account in accounts}
 	missing = [
-		_(account["account_type"])
+		_(account.get("account_type"))
 		for account in get_mandatory_account_types()
 		if account["account_type"] not in account_types
 	]
@@ -482,9 +476,12 @@ def get_mandatory_account_types():
 
 
 def unset_existing_data(company):
-	# remove accounts data from company
-	fieldnames = get_linked_fields("Account").get("Company", {}).get("fieldname", [])
-	frappe.db.set_value("Company", company, dict.fromkeys(fieldnames, ""))
+	# remove accounts data from company: the default account rows and Account fields of other apps
+	frappe.db.delete("Company Default Account", {"parenttype": "Company", "parent": company})
+	account_fields = frappe.get_meta("Company").get("fields", {"fieldtype": "Link", "options": "Account"})
+	if account_fields:
+		frappe.db.set_value("Company", company, dict.fromkeys([df.fieldname for df in account_fields], ""))
+	frappe.clear_document_cache("Company", company)
 
 	# import_coa authorizes company replacement; Accounts Manager cannot delete purchase templates.
 	for doctype in ("Sales Taxes and Charges Template", "Purchase Taxes and Charges Template"):
@@ -520,37 +517,36 @@ def set_default_accounts(company):
 	from erpnext.setup.doctype.company.company import install_country_fixtures
 
 	company = frappe.get_doc("Company", company)
-	company.update(
+	receivable_account = frappe.db.get_value(
+		"Account",
 		{
-			"default_receivable_account": frappe.db.get_value(
-				"Account",
-				{
-					"company": company.name,
-					"account_type": "Receivable",
-					"is_group": 0,
-					"account_currency": company.default_currency,
-				},
-			),
-			"default_payable_account": frappe.db.get_value(
-				"Account",
-				{
-					"company": company.name,
-					"account_type": "Payable",
-					"is_group": 0,
-					"account_currency": company.default_currency,
-				},
-			),
-			"default_provisional_account": frappe.db.get_value(
-				"Account",
-				{"company": company.name, "account_type": "Service Received But Not Billed", "is_group": 0},
-			),
-		}
+			"company": company.name,
+			"account_type": "Receivable",
+			"is_group": 0,
+			"account_currency": company.default_currency,
+		},
 	)
+	payable_account = frappe.db.get_value(
+		"Account",
+		{
+			"company": company.name,
+			"account_type": "Payable",
+			"is_group": 0,
+			"account_currency": company.default_currency,
+		},
+	)
+	provisional_account = frappe.db.get_value(
+		"Account",
+		{"company": company.name, "account_type": "Service Received But Not Billed", "is_group": 0},
+	)
+	company.set_default_account(RECEIVABLE, receivable_account)
+	company.set_default_account(PAYABLE, payable_account)
+	company.set_default_account(PROVISIONAL, provisional_account)
 
 	company.save()
 	company.update_default_account = True
 	company.set_default_accounts()
-	if company.default_cash_account:
+	if company.get_default_account(CASH):
 		company.set_mode_of_payment_account()
 	install_country_fixtures(company.name, company.country)
 	company.create_default_tax_template()

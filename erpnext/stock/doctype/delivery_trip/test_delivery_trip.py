@@ -434,7 +434,9 @@ class TestDeliveryTrip(ERPNextTestSuite):
 	def get_route_error(self, error):
 		from unittest.mock import patch
 
-		frappe.db.set_single_value("Google Settings", "api_key", "AIzaTestRouteKey")
+		google_settings = frappe.get_single("Google Settings")
+		google_settings.api_key = "AIzaTestRouteKey"
+		google_settings.save()
 		with patch("googlemaps.Client.directions", side_effect=error):
 			with self.assertRaises(frappe.ValidationError) as context:
 				self.delivery_trip.process_route(optimize=False)
@@ -487,6 +489,14 @@ class TestDeliveryTrip(ERPNextTestSuite):
 		).insert()
 		self.delivery_trip.delivery_stops[0].contact = other_contact.name
 		self.assertRaises(frappe.ValidationError, self.delivery_trip.save)
+
+	def test_driver_email_is_the_email_of_its_user(self):
+		from frappe.core.doctype.user.test_user import test_user
+
+		driver = self.delivery_trip.driver
+		with test_user(roles=["Delivery User"], generated_id=True) as user:
+			frappe.db.set_value("Driver", driver, "user", user.name)
+			self.assertEqual(get_driver_email(driver), {"email": user.email})
 
 
 def create_address(driver):
